@@ -1,218 +1,313 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[codz]
-*$py.class
+python
+"""
+Agent情感体系的形成与进化机制（优化版）
+融合人类实验数据（效价-唤醒模型、多巴胺/血清素功能）与Agent工程实践。
+"""
 
-# C extensions
-*.so
+import numpy as np
+import random
+from dataclasses import dataclass
+from typing import List, Tuple, Dict
+import copy
 
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+# ========== 配置 ==========
+@dataclass
+class Config:
+    # 情感维度：效价(Valence) + 唤醒(Arousal) [心理学经典模型]
+    emotion_dims: int = 2
+    # 神经递质：多巴胺(奖励/动机)，血清素(情绪稳定/冲动控制)
+    nt_types: int = 2
+    # 环境刺激
+    stimuli: List[str] = None
+    # 动作空间: 探索, 进食, 逃跑, 社交
+    actions: List[str] = None
+    
+    # 动力学参数
+    emotion_decay: float = 0.08
+    nt_decay: float = 0.12
+    stimulus_impact: float = 0.4
+    # 学习参数
+    hebbian_lr: float = 0.015
+    rl_lr: float = 0.1
+    # 进化参数
+    pop_size: int = 30
+    generations: int = 25
+    mutation_rate: float = 0.12
+    elite_ratio: float = 0.2
+    
+    def __post_init__(self):
+        if self.stimuli is None:
+            self.stimuli = ["food", "predator", "reward", "danger"]
+        if self.actions is None:
+            self.actions = ["explore", "eat", "flee", "socialize"]
 
-# PyInstaller
-#   Usually these files are written by a python script from a template
-#   before PyInstaller builds the exe, so as to inject date/other infos into it.
-*.manifest
-*.spec
+CFG = Config()
 
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
+# ========== 生物神经学核心 ==========
+class NeuroModulator:
+    """神经递质动力学 (指数衰减 + 脉冲释放)"""
+    def __init__(self):
+        self.concentration = np.array([0.5, 0.5])  # 多巴胺, 血清素
+        self.baseline = np.array([0.5, 0.5])
+    
+    def update(self, release: np.ndarray, dt: float = 0.1):
+        self.concentration += (release - CFG.nt_decay * (self.concentration - self.baseline)) * dt
+        np.clip(self.concentration, 0, 1, out=self.concentration)
+        return self.concentration
+    
+    def modulate(self) -> np.ndarray:
+        """返回调制信号: 多巴胺放大学习，血清素抑制恐惧"""
+        return self.concentration.copy()
 
-# Unit test / coverage reports
-htmlcov/
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py.cover
-.hypothesis/
-.pytest_cache/
-cover/
+class EmotionalState:
+    """效价-唤醒度情感空间 (Valence, Arousal)"""
+    def __init__(self):
+        self.vec = np.zeros(2)          # (valence, arousal)
+        self.baseline = np.array([0.2, 0.3])
+        # 刺激->情感变化矩阵 (四种刺激 -> valence, arousal)
+        self.stim_effect = np.array([
+            [0.6, 0.3],   # food -> 正效价，中等唤醒
+            [-0.7, 0.8],  # predator -> 负效价，高唤醒
+            [0.8, 0.2],   # reward -> 正效价，低唤醒
+            [-0.5, 0.6]   # danger -> 负效价，高唤醒
+        ])
+    
+    def update(self, stim_idx: int, intensity: float, nt_mod: np.ndarray, dt=0.1):
+        delta = self.stim_effect[stim_idx] * intensity * CFG.stimulus_impact
+        # 多巴胺增强效价变化，血清素抑制唤醒过度
+        delta[0] *= (1 + 0.5*nt_mod[0])
+        delta[1] *= (1 - 0.3*nt_mod[1])
+        dE = -CFG.emotion_decay * (self.vec - self.baseline) + delta
+        self.vec += dE * dt
+        np.clip(self.vec, -1, 1, out=self.vec)   # 效价[-1,1], 唤醒[0,1]但简化
+        return self.vec
 
-# Translations
-*.mo
-*.pot
+class SynapticLearner:
+    """突触可塑性: 刺激-情感关联的学习 (Hebbian)"""
+    def __init__(self):
+        # 权重: 刺激数 x 情感维度
+        self.weights = np.random.uniform(-0.2, 0.2, (len(CFG.stimuli), CFG.emotion_dims))
+    
+    def update(self, stim_idx: int, pre_emotion: np.ndarray, post_emotion: np.ndarray, dopamine: float):
+        # Hebbian + 多巴胺调制
+        delta = CFG.hebbian_lr * np.outer(np.eye(len(CFG.stimuli))[stim_idx], post_emotion - pre_emotion)
+        delta *= (1 + dopamine)
+        self.weights += delta
+        np.clip(self.weights, -1, 1, out=self.weights)
 
-# Django stuff:
-*.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
+# ========== Agent 个体 ==========
+class EmotionalAgent:
+    def __init__(self, genome: Dict = None):
+        self.age = 0
+        self.energy = 100.0
+        self.health = 100.0
+        self.nt = NeuroModulator()
+        self.emotion = EmotionalState()
+        self.synapse = SynapticLearner()
+        # 行为策略 (Q-table: 刺激数 x 动作数)，简化仅全局动作偏好
+        self.action_q = np.random.randn(len(CFG.actions)) * 0.5
+        
+        # 基因 (影响情感基线、神经递质基线、学习率、探索率等)
+        if genome is None:
+            self.genome = {
+                "emotion_base": np.random.uniform(0.1, 0.4, 2),
+                "nt_base": np.random.uniform(0.3, 0.7, 2),
+                "explore_rate": random.uniform(0.1, 0.4),
+                "reward_sens": random.uniform(0.6, 1.4)
+            }
+        else:
+            self.genome = genome
+        self._apply_genome()
+    
+    def _apply_genome(self):
+        self.emotion.baseline = self.genome["emotion_base"]
+        self.nt.baseline = self.genome["nt_base"]
+        self.nt.concentration = self.nt.baseline.copy()
+        self.explore_rate = self.genome["explore_rate"]
+        self.reward_sens = self.genome["reward_sens"]
+    
+    def perceive(self, stim_idx: int, intensity: float) -> np.ndarray:
+        nt_mod = self.nt.modulate()
+        new_emotion = self.emotion.update(stim_idx, intensity, nt_mod)
+        # 刺激引发神经递质释放
+        release = np.zeros(2)
+        if stim_idx == 0:  release[0] = 0.3 * intensity   # food -> 多巴胺
+        if stim_idx == 1:  release[1] = -0.2 * intensity  # predator -> 血清素降
+        if stim_idx == 2:  release[0] = 0.5 * intensity   # reward
+        if stim_idx == 3:  release[1] = -0.1 * intensity  # danger
+        self.nt.update(release)
+        return new_emotion
+    
+    def choose_action(self, stim_idx: int) -> int:
+        # 情感影响动作偏好
+        val, aro = self.emotion.vec
+        bias = np.zeros(len(CFG.actions))
+        # 恐惧(高唤醒+负效价) -> 逃跑倾向
+        if val < -0.3 and aro > 0.5:
+            bias[2] = 1.5   # flee
+        # 正效价 -> 社交/探索
+        if val > 0.4:
+            bias[0] = 0.8   # explore
+            bias[3] = 0.6   # socialize
+        # 饥饿(低能量) -> 进食倾向
+        if self.energy < 40:
+            bias[1] = 1.2   # eat
+        
+        q = self.action_q + bias
+        if random.random() < self.explore_rate:
+            return random.randint(0, len(CFG.actions)-1)
+        return int(np.argmax(q))
+    
+    def learn(self, stim_idx: int, action: int, reward: float, prev_emotion: np.ndarray, new_emotion: np.ndarray):
+        # 奖励引发多巴胺释放
+        dopamine = reward * self.reward_sens
+        self.nt.update(np.array([dopamine, 0.0]))
+        # 突触可塑性学习 (刺激-情感关联)
+        self.synapse.update(stim_idx, prev_emotion, new_emotion, dopamine)
+        # 强化学习更新动作价值
+        td_error = reward - self.action_q[action]
+        self.action_q[action] += CFG.rl_lr * td_error
+        np.clip(self.action_q, -2, 2, out=self.action_q)
+    
+    def metabolize(self, dt=0.1):
+        # 情感和神经递质自然衰减
+        self.emotion.update(-1, 0.0, self.nt.modulate(), dt)
+        self.nt.update(np.zeros(2), dt)
+        self.energy -= 0.6 * dt
+        self.health = max(0, self.health - (100 - self.energy) * 0.008)
+    
+    def fitness(self) -> float:
+        # 适应度: 能量, 健康, 情绪稳定性(效价方差小)
+        e_fit = self.energy / 100.0
+        h_fit = self.health / 100.0
+        emo_stab = 1.0 - np.std(self.emotion.vec)
+        return 0.4*e_fit + 0.4*h_fit + 0.2*emo_stab
 
-# Flask stuff:
-instance/
-.webassets-cache
+# ========== 环境 ==========
+class Environment:
+    @staticmethod
+    def step(agent: EmotionalAgent, stim_idx: int, action: int) -> float:
+        stim = CFG.stimuli[stim_idx]
+        reward = 0.0
+        # 动作-刺激联合结果
+        if stim == "food":
+            if action == 1:  # eat
+                reward = 18.0
+                agent.energy = min(100, agent.energy + 12)
+                agent.health += 2
+            else:
+                reward = -3.0; agent.energy -= 4
+        elif stim == "predator":
+            if action == 2:  # flee
+                reward = 12.0
+                agent.health -= 5
+            else:
+                reward = -12.0; agent.health -= 25
+        elif stim == "reward":
+            if action == 0:  # explore
+                reward = 15.0
+                agent.energy += 8
+            else:
+                reward = 2.0
+        elif stim == "danger":
+            if action == 2:  # flee
+                reward = 8.0
+            else:
+                reward = -8.0; agent.health -= 18
+        # 边界限制
+        agent.energy = np.clip(agent.energy, 0, 100)
+        agent.health = np.clip(agent.health, 0, 100)
+        return reward
 
-# Scrapy stuff:
-.scrapy
+# ========== 进化引擎 ==========
+class Evolution:
+    def __init__(self):
+        self.pop = [EmotionalAgent() for _ in range(CFG.pop_size)]
+    
+    def evaluate(self, agent: EmotionalAgent, steps=40):
+        # 重置生命周期
+        agent.energy = 100.0; agent.health = 100.0
+        agent.emotion.vec = np.zeros(2)
+        agent.nt.concentration = agent.nt.baseline.copy()
+        for _ in range(steps):
+            stim_idx = random.randint(0, len(CFG.stimuli)-1)
+            intensity = random.uniform(0.5, 1.0)
+            prev_emo = agent.emotion.vec.copy()
+            agent.perceive(stim_idx, intensity)
+            action = agent.choose_action(stim_idx)
+            reward = Environment.step(agent, stim_idx, action)
+            agent.learn(stim_idx, action, reward, prev_emo, agent.emotion.vec.copy())
+            agent.metabolize()
+            if agent.energy <= 0 or agent.health <= 0:
+                break
+        return agent.fitness()
+    
+    def select(self, fits):
+        # 锦标赛选择
+        idx = random.sample(range(len(self.pop)), 3)
+        return self.pop[max(idx, key=lambda i: fits[i])]
+    
+    def crossover(self, g1: Dict, g2: Dict) -> Dict:
+        child = {}
+        for k in g1:
+            if isinstance(g1[k], np.ndarray):
+                mask = np.random.rand(*g1[k].shape) < 0.5
+                child[k] = np.where(mask, g1[k], g2[k])
+            else:
+                child[k] = random.choice([g1[k], g2[k]])
+        return child
+    
+    def mutate(self, genome: Dict):
+        for k in genome:
+            if random.random() < CFG.mutation_rate:
+                if isinstance(genome[k], np.ndarray):
+                    genome[k] += np.random.normal(0, 0.08, genome[k].shape)
+                    np.clip(genome[k], 0, 1, out=genome[k])
+                else:
+                    delta = random.uniform(-0.15, 0.15)
+                    genome[k] = np.clip(genome[k] + delta, 0.05, 0.9)
+    
+    def evolve(self):
+        for gen in range(CFG.generations):
+            fits = [self.evaluate(agent) for agent in self.pop]
+            # 精英保留
+            elite_num = int(CFG.elite_ratio * CFG.pop_size)
+            elite_idx = np.argsort(fits)[-elite_num:]
+            new_pop = [copy.deepcopy(self.pop[i]) for i in elite_idx]
+            # 交叉变异填充
+            while len(new_pop) < CFG.pop_size:
+                p1 = self.select(fits)
+                p2 = self.select(fits)
+                child_genome = self.crossover(p1.genome, p2.genome)
+                self.mutate(child_genome)
+                new_pop.append(EmotionalAgent(child_genome))
+            self.pop = new_pop
+            print(f"Gen {gen+1:2d}: best={max(fits):.3f}, avg={np.mean(fits):.3f}")
+        return self.pop[np.argmax([self.evaluate(a, steps=80) for a in self.pop])]
 
-# Sphinx documentation
-docs/_build/
-
-# PyBuilder
-.pybuilder/
-target/
-
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# IPython
-profile_default/
-ipython_config.py
-
-# pyenv
-#   For a library or package, you might want to ignore these files since the code is
-#   intended to run in multiple environments; otherwise, check them in:
-# .python-version
-
-# pipenv
-#   According to pypa/pipenv#598, it is recommended to include Pipfile.lock in version control.
-#   However, in case of collaboration, if having platform-specific dependencies or dependencies
-#   having no cross-platform support, pipenv may install dependencies that don't work, or not
-#   install all needed dependencies.
-# Pipfile.lock
-
-# UV
-#   Similar to Pipfile.lock, it is generally recommended to include uv.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-# uv.lock
-
-# poetry
-#   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-#   https://python-poetry.org/docs/basic-usage/#commit-your-poetrylock-file-to-version-control
-# poetry.lock
-# poetry.toml
-
-# pdm
-#   Similar to Pipfile.lock, it is generally recommended to include pdm.lock in version control.
-#   pdm recommends including project-wide configuration in pdm.toml, but excluding .pdm-python.
-#   https://pdm-project.org/en/latest/usage/project/#working-with-version-control
-# pdm.lock
-# pdm.toml
-.pdm-python
-.pdm-build/
-
-# pixi
-#   Similar to Pipfile.lock, it is generally recommended to include pixi.lock in version control.
-# pixi.lock
-#   Pixi creates a virtual environment in the .pixi directory, just like venv module creates one
-#   in the .venv directory. It is recommended not to include this directory in version control.
-.pixi
-
-# PEP 582; used by e.g. github.com/David-OConnor/pyflow and github.com/pdm-project/pdm
-__pypackages__/
-
-# Celery stuff
-celerybeat-schedule
-celerybeat.pid
-
-# Redis
-*.rdb
-*.aof
-*.pid
-
-# RabbitMQ
-mnesia/
-rabbitmq/
-rabbitmq-data/
-
-# ActiveMQ
-activemq-data/
-
-# SageMath parsed files
-*.sage.py
-
-# Environments
-.env
-.envrc
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
-
-# Spyder project settings
-.spyderproject
-.spyproject
-
-# Rope project settings
-.ropeproject
-
-# mkdocs documentation
-/site
-
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
-# Pyre type checker
-.pyre/
-
-# pytype static type analyzer
-.pytype/
-
-# Cython debug symbols
-cython_debug/
-
-# PyCharm
-#   JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#   be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#   and can be added to the global gitignore or merged into this file.  For a more nuclear
-#   option (not recommended) you can uncomment the following to ignore the entire idea folder.
-# .idea/
-
-# Abstra
-#   Abstra is an AI-powered process automation framework.
-#   Ignore directories containing user credentials, local state, and settings.
-#   Learn more at https://abstra.io/docs
-.abstra/
-
-# Visual Studio Code
-#   Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore 
-#   that can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
-#   and can be added to the global gitignore or merged into this file. However, if you prefer, 
-#   you could uncomment the following to ignore the entire vscode folder
-# .vscode/
-# Temporary file for partial code execution
-tempCodeRunnerFile.py
-
-# Ruff stuff:
-.ruff_cache/
-
-# PyPI configuration file
-.pypirc
-
-# Marimo
-marimo/_static/
-marimo/_lsp/
-__marimo__/
-
-# Streamlit
-.streamlit/secrets.toml
+# ========== 演示 ==========
+if __name__ == "__main__":
+    np.random.seed(42)
+    random.seed(42)
+    evo = Evolution()
+    print("=== 情感Agent种群进化 ===")
+    best = evo.evolve()
+    
+    print("\n=== 最优Agent行为演示 ===")
+    agent = best
+    agent.energy = 100; agent.health = 100
+    for step in range(25):
+        stim_idx = random.randint(0, 3)
+        intensity = random.uniform(0.6, 1.0)
+        prev_emo = agent.emotion.vec.copy()
+        agent.perceive(stim_idx, intensity)
+        action = agent.choose_action(stim_idx)
+        reward = Environment.step(agent, stim_idx, action)
+        agent.learn(stim_idx, action, reward, prev_emo, agent.emotion.vec.copy())
+        agent.metabolize()
+        print(f"Step{step+1:2d} | {CFG.stimuli[stim_idx]:7s} | "
+              f"效价={agent.emotion.vec[0]:+.2f} 唤醒={agent.emotion.vec[1]:.2f} | "
+              f"动作={CFG.actions[action]:8s} | 奖励={reward:+5.1f} | E={agent.energy:.0f} H={agent.health:.0f}")
+        if agent.energy <= 0 or agent.health <= 0:
+            print("Agent死亡")
+            break
